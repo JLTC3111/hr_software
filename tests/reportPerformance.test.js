@@ -101,6 +101,30 @@ test('approved leave and rejected hours retain the shared attendance exclusions'
   assert.equal(performance.totalHours, 2);
 });
 
+test('cross-month leave cleanup keeps the same report hours and scores in each month', () => {
+  const leaveRequests = [{ employee_id: 'a', start_date: '2026-11-30', end_date: '2026-12-01', status: 'approved' }];
+  const preserved = [
+    time(6, { date: '2026-11-30', status: 'pending' }),
+    time(2, { date: '2026-11-30', hour_type: 'overtime' }),
+    time(8, { date: '2026-12-01', hour_type: 'wfh' }),
+    time(3, { date: '2026-12-01', hour_type: 'holiday' }),
+  ];
+  const before = [...preserved, time(8, { date: '2026-11-30' }), time(8, { date: '2026-12-01' })];
+  for (const [startDate, endDate, hours, timeScore] of [
+    ['2026-11-01', '2026-11-30', 2, '1.1'],
+    ['2026-12-01', '2026-12-31', 3, '1.7'],
+  ]) {
+    const options = { startDate, endDate, leaveRequests };
+    for (const entries of [before, preserved]) {
+      const monthly = entries.filter(entry => entry.date >= startDate && entry.date <= endDate);
+      const report = computeEmployeePerformance(employee, monthly, [], [], options);
+      assert.equal(report.regularHours, 0);
+      assert.equal(report.totalHours, hours);
+      assert.equal(report.timeScore, timeScore);
+    }
+  }
+});
+
 test('goals alone keep an applicable time target and redistribute the absent task weight', () => {
   const performance = computeEmployeePerformance(employee, [], [], [{ employee_id: 'a', status: 'completed' }], period);
   assert.equal(performance.overallScore, '9.1');

@@ -1,8 +1,11 @@
 import { readFileSync, readdirSync } from 'node:fs';
+import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import process from 'node:process';
+import { verifyAttendanceRest } from '../tests/helpers/attendanceRest.js';
+import { summarizeAttendance } from '../src/utils/attendanceRules.js';
 
 // This runner can only target the disposable local audit container. It never
 // reads .env, a linked Supabase project, or a production connection string.
@@ -20,11 +23,16 @@ const psql = (db, sql) => {
 let created = false;
 let productionCreated = false;
 const productionDatabase = `${database}_production`;
+let forwardCreated = false;
+const forwardDatabase = `${database}_forward`;
 const attendanceMigration = '20260925093907_exclude_approved_leave_from_worked_days.sql';
 const timeClockReadMigration = '20260926130934_optimize_time_clock_read_policy.sql';
 const bulkAttendanceMigration = '20261118153302_enforce_bulk_attendance_eligibility.sql';
+const securityForward = '20261208040028_restrict_time_tracking_summary_access.sql';
+const leaveForward = '20261208040151_repair_approved_leave_transactions.sql';
 const sqlFile = file => readFileSync(path.join(root, file), 'utf8');
-const replayAttendance = db => psql(db, `BEGIN;\n${sqlFile(`supabase/migrations/${attendanceMigration}`)}\nCOMMIT;`);
+const applyMigration = (db, file) => psql(db, `BEGIN;\n${sqlFile(`supabase/migrations/${file}`)}\nCOMMIT;`);
+const replayAttendance = db => applyMigration(db, attendanceMigration);
 const summaryFingerprint = db => psql(db, `SELECT jsonb_agg(to_jsonb(s)-'updated_at' ORDER BY employee_id,year,month) FROM public.time_tracking_summary s;`);
 const runAttendanceCases = db => {
   console.log(psql(db, sqlFile('tests/database/attendance-regressions.sql')));
@@ -60,13 +68,15 @@ const waitFor = async predicate => {
     await new Promise(resolve => setTimeout(resolve, 40));
   }
 };
-const runConcurrencyCases = async db => {
+const runConcurrencyCases = async (db, throughBulkRpc = false) => {
   const auth = `SET SESSION AUTHORIZATION authenticator; SET ROLE authenticated;
     SET request.jwt.claims='{"role":"authenticated","sub":"90000000-0000-0000-0000-000000000003"}';`;
   for (const [index, approvalFirst] of [false, true].entries()) {
     const date = `2029-10-0${index + 1}`;
-    const fill = `WITH inserted AS (INSERT INTO public.time_entries(employee_id,date,clock_in,clock_out,hours,hour_type,status,notes)
-      VALUES('att-b','${date}','09:00','17:00',8,'regular','approved','Standard hours filled by admin: race') RETURNING id) SELECT count(*) FROM inserted;`;
+    const fill = throughBulkRpc
+      ? `SELECT jsonb_array_length(public.create_bulk_time_entries('[{"employee_id":"att-b","date":"${date}","clock_in":"09:00","clock_out":"17:00","hours":8,"hour_type":"regular","status":"approved","notes":"Standard hours filled by admin: race"}]') -> 'data');`
+      : `WITH inserted AS (INSERT INTO public.time_entries(employee_id,date,clock_in,clock_out,hours,hour_type,status,notes)
+        VALUES('att-b','${date}','09:00','17:00',8,'regular','approved','Standard hours filled by admin: race') RETURNING id) SELECT count(*) FROM inserted;`;
     const approve = `INSERT INTO public.leave_requests(employee_id,leave_type,start_date,end_date,status,reason)
       VALUES('att-b','annual','${date}','${date}','approved','race');`;
     const first = concurrentSession(db), second = concurrentSession(db);
@@ -87,7 +97,7 @@ const runConcurrencyCases = async db => {
       await Promise.allSettled([first.done, second.done]);
     }
   }
-  console.log('2 two-session READ COMMITTED race cases passed');
+  console.log(`2 two-session READ COMMITTED race cases passed (${throughBulkRpc ? 'bulk RPC' : 'table writes'})`);
 };
 const runBulkAttendanceCases = async db => {
   console.log(psql(db, sqlFile('tests/database/bulk-attendance.sql')));
@@ -122,6 +132,92 @@ const runBulkAttendanceCases = async db => {
     await Promise.allSettled([statusChange.done, bulkWrite.done]);
   }
 };
+
+const runForwardCases = async db => {
+  psql(db, sqlFile('tests/database/attendance-forward-boundary.sql'));
+  const dataState = () => psql(db, `SELECT jsonb_build_array(
+    (SELECT jsonb_agg(t ORDER BY id) FROM public.time_entries t),
+    (SELECT jsonb_agg(t ORDER BY id) FROM public.time_tracking_summary t));`);
+  const before = dataState();
+  assert.equal(psql(db, "SELECT has_table_privilege('anon','public.time_tracking_summary','SELECT');"), 't');
+  assert.throws(() => applyMigration(db, leaveForward), /Apply the scoped attendance summary access migration first/);
+  applyMigration(db, securityForward);
+  assert.equal(dataState(), before, 'Security migration must make no record changes');
+  assert.equal(psql(db, `SELECT NOT has_table_privilege('anon','public.time_tracking_summary','SELECT')
+    AND NOT has_table_privilege('authenticated','public.time_tracking_summary','UPDATE')
+    AND NOT (SELECT prosecdef FROM pg_proc WHERE oid='public.update_time_tracking_summary(text,integer,integer)'::regprocedure)
+    AND EXISTS (SELECT 1 FROM pg_policies WHERE tablename='time_tracking_summary' AND policyname='customer_boundary_select');`), 't');
+  psql(db, `SET SESSION AUTHORIZATION authenticator; SET ROLE authenticated;
+    SET request.jwt.claims='{"role":"authenticated","sub":"90000000-0000-0000-0000-000000000001"}';
+    INSERT INTO public.time_entries(employee_id,date,clock_in,clock_out,hours) VALUES('att-a','2028-05-03','09:00','17:00',8);
+    SELECT attendance_audit.assert((SELECT total_hours=8 FROM public.time_tracking_summary WHERE employee_id='att-a' AND year=2028 AND month=5),
+      'Source writes still update the summary with only the security phase applied');`);
+
+  const rollback = psql(db, `SELECT pg_get_functiondef('private.recompute_time_tracking_summary(text,integer,integer)'::regprocedure)
+    || ';' || pg_get_functiondef('public.trigger_update_summary()'::regprocedure) || ';';`);
+  const beforeLeave = dataState();
+  applyMigration(db, leaveForward);
+  applyMigration(db, securityForward);
+  applyMigration(db, leaveForward);
+  assert.equal(dataState(), beforeLeave, 'Replaying the forward migrations must not backfill historical rows');
+  console.log(psql(db, sqlFile('tests/database/attendance-forward.sql')));
+  await runConcurrencyCases(db, true);
+  for (const [employeeId, month, year, endDate] of [['att-a', 11, 2026, '2026-11-30'], ['att-b', 1, 2027, '2027-01-31']]) {
+    const fixture = JSON.parse(psql(db, `SELECT jsonb_build_object(
+      'timeEntries', (SELECT coalesce(jsonb_agg(t), '[]') FROM public.time_entries t WHERE employee_id='${employeeId}'),
+      'leaveRequests', (SELECT coalesce(jsonb_agg(t), '[]') FROM public.leave_requests t WHERE employee_id='${employeeId}'),
+      'overtimeLogs', (SELECT coalesce(jsonb_agg(t), '[]') FROM public.overtime_logs t WHERE employee_id='${employeeId}'),
+      'summary', (SELECT to_jsonb(s) FROM public.time_tracking_summary s WHERE employee_id='${employeeId}' AND month=${month} AND year=${year}));`));
+    const rendered = summarizeAttendance({ ...fixture, employeeId, startDate: `${endDate.slice(0, 7)}-01`, endDate });
+    for (const field of ['days_worked', 'leave_days', 'regular_hours', 'overtime_hours', 'holiday_overtime_hours', 'total_hours', 'attendance_rate']) {
+      assert.equal(rendered[field], fixture.summary[field], `${employeeId} ${endDate} ${field}`);
+    }
+  }
+  console.log('Stored summaries match the shared dashboard and report calculation for reviewed fixtures');
+  await verifyAttendanceRest(container, db, psql);
+
+  const audit = JSON.parse(psql(db, sqlFile('supabase/maintenance/audit_approved_leave.sql')));
+  assert.ok(audit.by_month.some(month => month.month_start === '2026-09-01' && month.generated_rows === 1));
+  const script = sqlFile('supabase/maintenance/repair_approved_leave.sql');
+  const scope = `\\set from_month 2026-09-01\n\\set through_month 2026-10-01\n\\set employee_ids '["att-a"]'\n`;
+  const beforeRepair = dataState();
+  const dryRun = psql(db, scope + script);
+  const plan = dryRun.match(/^Plan ([\da-f]{32})$/m)?.[1];
+  assert.ok(plan, dryRun);
+  assert.match(dryRun, /Dry run/);
+  assert.equal(dataState(), beforeRepair);
+  const backup = `/tmp/${db}-attendance.json`;
+  const approval = `\\set apply true\n\\set approved_plan ${plan}\n`;
+  const readBackup = () => spawnSync('docker', ['exec', container, 'cat', backup], { encoding: 'utf8' });
+  try {
+    assert.throws(() => psql(db, scope + '\\set apply true\n\\set approved_plan invalid\n' + script), /Plan differs/);
+    assert.throws(() => psql(db, scope + approval + `\\set backup_file /nonexistent${backup}\n` + script), /No such file/);
+    assert.equal(dataState(), beforeRepair, 'A rejected plan or backup failure must roll back');
+    psql(db, scope + approval + `\\set backup_file ${backup}\n` + script);
+    const saved = JSON.parse(readBackup().stdout);
+    assert.equal(saved.plan, plan);
+    assert.deepEqual(saved.generated.map(row => row.notes), ['Standard hours filled by admin: Exact', 'Standard hours filled by admin: Last date']);
+    assert.equal(saved.summaries.length, 2);
+    assert.equal(psql(db, `SELECT count(*)=2 FROM public.time_entries WHERE employee_id='att-a' AND notes IN ('Manual 09-17','Standard hours filled by admin: Overtime');`), 't');
+    const afterRepair = dataState();
+    assert.match(psql(db, scope + approval + script), /No changes required/);
+    assert.equal(dataState(), afterRepair);
+    console.log('Historical audit, dry run, approval digest, backup, reconciliation and safe replay verified');
+  } finally {
+    spawnSync('docker', ['exec', container, 'rm', '-f', backup], { stdio: 'ignore' });
+  }
+
+  psql(db, `BEGIN;
+    DROP TRIGGER time_entries_skip_bulk_fill_on_leave ON public.time_entries;
+    ${rollback}
+    DROP FUNCTION private.calculate_time_tracking_summary(text,integer,integer);
+    DROP FUNCTION public.skip_generated_hours_on_approved_leave();
+    COMMIT;`);
+  assert.equal(psql(db, `SELECT NOT has_table_privilege('anon','public.time_tracking_summary','SELECT')
+    AND NOT has_function_privilege('anon','public.update_time_tracking_summary(text,integer,integer)','EXECUTE');`), 't');
+  console.log('Business rollback retained summary and RPC access restrictions');
+};
+
 try {
   psql('postgres', `CREATE DATABASE ${database};`);
   created = true;
@@ -201,6 +297,8 @@ try {
   }
   console.log(psql(productionDatabase, sqlFile('tests/database/time-clock-read-policy.sql')));
   psql(productionDatabase, sqlFile('tests/database/attendance-fixture.sql'));
+  psql('postgres', `CREATE DATABASE ${forwardDatabase} TEMPLATE ${productionDatabase};`);
+  forwardCreated = true;
   replayAttendance(productionDatabase);
   if (psql(productionDatabase, `SELECT prosecdef FROM pg_proc WHERE oid='public.update_time_tracking_summary(text,integer,integer)'::regprocedure`) !== 'f') {
     throw new Error('Production INVOKER was elevated');
@@ -214,7 +312,7 @@ try {
   // hardened wrapper before consolidation as a distinct upgrade path.
   psql('postgres', `DROP DATABASE ${database}; CREATE DATABASE ${database};`);
   psql(database, sqlFile('tests/database/platform.sql'));
-  for (const migration of migrations.filter(file => file !== attendanceMigration)) {
+  for (const migration of migrations.filter(file => file !== attendanceMigration && file < securityForward)) {
     psql(database, `BEGIN;\n${sqlFile(`supabase/migrations/${migration}`)}\nCOMMIT;`);
   }
   psql(database, sqlFile('tests/database/attendance-fixture.sql'));
@@ -223,7 +321,9 @@ try {
   runAttendanceCases(database);
   await runConcurrencyCases(database);
   await runBulkAttendanceCases(database);
+  await runForwardCases(forwardDatabase);
 } finally {
+  if (forwardCreated) psql('postgres', `DROP DATABASE ${forwardDatabase};`);
   if (productionCreated) psql('postgres', `DROP DATABASE ${productionDatabase};`);
   if (created) psql('postgres', `DROP DATABASE ${database};`);
 }

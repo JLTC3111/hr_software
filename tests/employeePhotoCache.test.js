@@ -42,6 +42,7 @@ test('photo update removal employee deletion and auth cache clear invalidate por
   service.clearEmployeePhotoCache();
   assert.equal((await service.getEmployeePhotos()).data.a, 'third');
   assert.equal((await service.deleteEmployee('a')).success, true);
+  assert.equal(client.calls.some(call => call.table === 'time_tracking_summary'), false);
   assert.equal((await service.getEmployeePhotos()).data.a, undefined);
 });
 
