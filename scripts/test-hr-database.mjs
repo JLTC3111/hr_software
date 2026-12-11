@@ -1,10 +1,11 @@
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import process from 'node:process';
 import { verifyAttendanceRest } from '../tests/helpers/attendanceRest.js';
+import { verifyAdmsRest } from '../tests/helpers/admsRest.js';
 import { summarizeAttendance } from '../src/utils/attendanceRules.js';
 
 // This runner can only target the disposable local audit container. It never
@@ -30,8 +31,11 @@ const timeClockReadMigration = '20260926130934_optimize_time_clock_read_policy.s
 const bulkAttendanceMigration = '20261118153302_enforce_bulk_attendance_eligibility.sql';
 const securityForward = '20261208040028_restrict_time_tracking_summary_access.sql';
 const leaveForward = '20261208040151_repair_approved_leave_transactions.sql';
+const admsMigration = '20261209031148_adms_raw_ingestion.sql';
 const sqlFile = file => readFileSync(path.join(root, file), 'utf8');
 const applyMigration = (db, file) => psql(db, `BEGIN;\n${sqlFile(`supabase/migrations/${file}`)}\nCOMMIT;`);
+const readOnly = (db, file) => JSON.parse(psql(db, `BEGIN READ ONLY;\n${sqlFile(file)}\nCOMMIT;`));
+const releaseCatalog = db => readOnly(db, 'supabase/maintenance/verify_hr_adms_catalog.sql');
 const replayAttendance = db => applyMigration(db, attendanceMigration);
 const summaryFingerprint = db => psql(db, `SELECT jsonb_agg(to_jsonb(s)-'updated_at' ORDER BY employee_id,year,month) FROM public.time_tracking_summary s;`);
 const runAttendanceCases = db => {
@@ -133,7 +137,34 @@ const runBulkAttendanceCases = async db => {
   }
 };
 
-const runForwardCases = async db => {
+const verifyAdmsRestore = db => {
+  const restoreDb = `${db}_adms_restore`;
+  const fingerprint = dbName => psql(dbName, `SELECT md5(jsonb_build_array(
+    (SELECT jsonb_agg(d ORDER BY id) FROM adms_private.devices d),
+    (SELECT jsonb_agg(e ORDER BY id) FROM adms_private.attendance_events e),
+    (SELECT jsonb_agg(r ORDER BY id) FROM adms_private.receipts r))::text);`);
+  const before = fingerprint(db);
+  const dump = spawnSync('docker', ['exec', container, 'pg_dump', '-Fc', '-n', 'adms_private', '-U', 'postgres', db]);
+  assert.equal(dump.status, 0, dump.stderr.toString());
+  assert.ok(dump.stdout.length > 0);
+  psql('postgres', `CREATE DATABASE ${restoreDb};`);
+  try {
+    const restore = spawnSync('docker', ['exec', '-i', container, 'pg_restore', '--single-transaction', '-U', 'postgres',
+      '-d', restoreDb], { input: dump.stdout });
+    assert.equal(restore.status, 0, restore.stderr.toString());
+    assert.equal(fingerprint(restoreDb), before);
+    assert.equal(psql(restoreDb, `SELECT
+      NOT has_schema_privilege('anon','adms_private','USAGE')
+      AND NOT has_table_privilege('authenticated','adms_private.attendance_events','SELECT')
+      AND EXISTS (SELECT FROM pg_constraint WHERE conrelid='adms_private.attendance_events'::regclass
+        AND contype='u' AND convalidated);`), 't');
+  } finally {
+    psql('postgres', `DROP DATABASE ${restoreDb};`);
+  }
+  console.log('ADMS private schema backup restored into a new local database with identical rows, grants and deduplication constraint');
+};
+
+const runForwardCases = async (db, freshCatalog) => {
   psql(db, sqlFile('tests/database/attendance-forward-boundary.sql'));
   const dataState = () => psql(db, `SELECT jsonb_build_array(
     (SELECT jsonb_agg(t ORDER BY id) FROM public.time_entries t),
@@ -174,7 +205,43 @@ const runForwardCases = async db => {
     }
   }
   console.log('Stored summaries match the shared dashboard and report calculation for reviewed fixtures');
-  await verifyAttendanceRest(container, db, psql);
+  const beforeAdms = dataState();
+  applyMigration(db, admsMigration);
+  assert.equal(dataState(), beforeAdms, 'ADMS migration isolates existing attendance data');
+  await verifyAttendanceRest(container, db, psql, context => verifyAdmsRest(db, psql, context));
+  verifyAdmsRestore(db);
+
+  const forwardCatalog = releaseCatalog(db);
+  const admsFunction = catalog => catalog.functions.find(row => row.signature.startsWith('public.adms_exchange('));
+  assert.deepEqual(admsFunction(forwardCatalog), admsFunction(freshCatalog));
+  assert.deepEqual(admsFunction(forwardCatalog).execute, { anon: false, authenticated: false, service_role: true });
+  assert.equal(admsFunction(forwardCatalog).public_execute, false);
+  for (const key of ['adms_schema_usage', 'adms_schema_public_access', 'adms_columns', 'adms_indexes']) {
+    assert.deepEqual(forwardCatalog[key], freshCatalog[key], key);
+  }
+  assert.ok(forwardCatalog.constraints.some(row => row.relation === 'public.time_tracking_summary'
+    && row.validated && row.definition.includes('ON DELETE CASCADE')));
+  if (process.env.HR_VERIFY_CATALOG_FILE) {
+    writeFileSync(process.env.HR_VERIFY_CATALOG_FILE, JSON.stringify({ freshCatalog, forwardCatalog }, null, 2), { flag: 'wx', mode: 0o600 });
+  }
+  console.log('Read-only release catalog verified on both migration paths, including summary cascade and ADMS routine privileges');
+
+  psql(db, `INSERT INTO public.time_entries (employee_id,date,clock_in,clock_out,hours,hour_type,status)
+    VALUES ('att-a','2025-10-06','09:00','16:30',7.5,'regular','approved');
+    UPDATE public.time_tracking_summary SET total_hours=NULL WHERE employee_id='att-a' AND year=2025 AND month=10;
+    INSERT INTO public.time_tracking_summary
+      (employee_id,year,month,days_worked,leave_days,regular_hours,overtime_hours,holiday_overtime_hours,total_hours,attendance_rate)
+    VALUES ('att-b',2025,11,0,0,0,0,0,NULL,0), ('att-b',2025,12,0,0,NULL,0,0,NULL,0);`);
+  const beforePreview = dataState();
+  const preview = readOnly(db, 'supabase/maintenance/preview_historical_attendance_2025.sql');
+  assert.equal(dataState(), beforePreview, 'Historical preview must execute in a read-only transaction');
+  assert.deepEqual(preview.review.map(row => [row.month_start, row.finding, row.before.total_hours, row.expected.total_hours]), [
+    ['2025-10-01', 'source_comparison_difference', null, 7.5],
+    ['2025-11-01', 'legacy_null_consistent_with_zero_hours', null, 0],
+    ['2025-12-01', 'no_counted_source_for_null', null, 0],
+  ]);
+  assert.ok(preview.review.every(row => !('employee_id' in row)));
+  console.log('Read-only historical preview verified NULL classifications and expected values in isolated fixtures');
 
   const audit = JSON.parse(psql(db, sqlFile('supabase/maintenance/audit_approved_leave.sql')));
   assert.ok(audit.by_month.some(month => month.month_start === '2026-09-01' && month.generated_rows === 1));
@@ -258,6 +325,7 @@ try {
   console.log(psql(database, sqlFile('tests/database/audit-fixes.sql')));
   console.log(psql(database, sqlFile('tests/database/time-clock-read-policy.sql')));
   console.log(psql(database, sqlFile('tests/database/workload-task-lifecycle.sql')));
+  const freshCatalog = releaseCatalog(database);
 
   // Separate databases keep the original access regressions independent from
   // attendance fixtures. Production has not received the access-hardening
@@ -321,7 +389,7 @@ try {
   runAttendanceCases(database);
   await runConcurrencyCases(database);
   await runBulkAttendanceCases(database);
-  await runForwardCases(forwardDatabase);
+  await runForwardCases(forwardDatabase, freshCatalog);
 } finally {
   if (forwardCreated) psql('postgres', `DROP DATABASE ${forwardDatabase};`);
   if (productionCreated) psql('postgres', `DROP DATABASE ${productionDatabase};`);

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHmac, randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 
-export async function verifyAttendanceRest(container, database, psql) {
+export async function verifyAttendanceRest(container, database, psql, verifyMore) {
   const name = `hr-attendance-rest-${process.pid}`;
   const login = `hr_attendance_rest_${process.pid}`;
   const password = randomBytes(24).toString('hex');
@@ -89,6 +89,7 @@ export async function verifyAttendanceRest(container, database, psql) {
     await refreshed('att-outside', jwt(11));
     await refreshed('att-outside', jwt(0, { role: 'service_role' }));
     console.log('25 local PostgREST checks passed for summary, legacy view, and RPC across HR roles');
+    await verifyMore?.({ binding, jwt, request });
   } finally {
     for (const args of [['rm', '-f', name], ['network', 'disconnect', name, container], ['network', 'rm', name]]) {
       spawnSync('docker', args, { stdio: 'ignore' });

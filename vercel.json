@@ -30,7 +30,23 @@
   ],
   "rewrites": [
     {
-      "source": "/((?!assets/).*)",
+      "source": "/iclock/cdata",
+      "destination": "/api/adms/cdata"
+    },
+    {
+      "source": "/iclock/getrequest",
+      "destination": "/api/adms/getrequest"
+    },
+    {
+      "source": "/iclock/devicecmd",
+      "destination": "/api/adms/devicecmd"
+    },
+    {
+      "source": "/iclock/ping",
+      "destination": "/api/adms/ping"
+    },
+    {
+      "source": "/((?!assets/|iclock(?:/|$)|api/adms(?:/|$)).*)",
       "destination": "/index.html"
     }
   ]
